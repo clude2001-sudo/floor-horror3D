@@ -1,0 +1,106 @@
+name: Build APK
+on:
+  workflow_dispatch: {}
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Assemble game from parts
+        run: |
+          mkdir -p game scripts
+          cat game.zip.0* > game.zip
+          unzip -q game.zip -d game
+          ls game
+      - name: Create project files
+        run: |
+          cat > package.json <<'FH_EOF'
+          {
+            "name": "floors-horror",
+            "version": "1.0.0",
+            "private": true,
+            "description": "الطابقان والمتاهة - تغليف Capacitor لأندرويد",
+            "scripts": { "prepare:www": "node scripts/prepare.mjs" },
+            "dependencies": {
+              "@capacitor/android": "^6.1.2",
+              "@capacitor/cli": "^6.1.2",
+              "@capacitor/core": "^6.1.2",
+              "three": "0.160.0",
+              "three-mesh-bvh": "0.6.8"
+            }
+          }
+          FH_EOF
+          cat > capacitor.config.json <<'FH_EOF'
+          {
+            "appId": "com.floorshorror.game",
+            "appName": "الطابقان والمتاهة",
+            "webDir": "www",
+            "backgroundColor": "#000000",
+            "server": { "androidScheme": "https" }
+          }
+          FH_EOF
+          cat > scripts/prepare.mjs <<'FH_EOF'
+          // يجهّز مجلد www: ينسخ اللعبة من game/ ويضع مكتبات three.js محلياً (التطبيق يعمل بدون إنترنت) ويعدّل importmap
+          import fs from 'node:fs'; import path from 'node:path';
+          const root = process.cwd(), src = path.join(root, 'game'), out = path.join(root, 'www'), nm = path.join(root, 'node_modules'), lib = path.join(out, 'libs');
+          if (!fs.existsSync(path.join(src, 'index.html'))) { console.error('ضع ملفات اللعبة داخل المجلد game (يجب أن يحتوي على index.html و assets)'); process.exit(1); }
+          fs.rmSync(out, { recursive: true, force: true });
+          fs.cpSync(src, out, { recursive: true, filter: p => !/[\\/](node_modules|\.git)([\\/]|$)/.test(p) });
+          const cp = (a, b) => { const from = path.join(nm, a); if (!fs.existsSync(from)) throw new Error('ناقص: ' + from + ' — شغّل npm install أولاً'); fs.cpSync(from, path.join(lib, b), { recursive: true }); };
+          fs.mkdirSync(lib, { recursive: true });
+          cp('three/build', 'three/build');
+          for (const d of ['loaders', 'utils', 'libs', 'curves', 'environments']) cp('three/examples/jsm/' + d, 'three/examples/jsm/' + d);
+          cp('three-mesh-bvh/build', 'three-mesh-bvh/build');
+          const f = path.join(out, 'index.html'); let h = fs.readFileSync(f, 'utf8'); const re = /<script type="importmap">[\s\S]*?<\/script>/;
+          if (!re.test(h)) throw new Error('لم أجد importmap في index.html');
+          h = h.replace(re, '<script type="importmap">\n{"imports":{"three":"./libs/three/build/three.module.js","three/addons/":"./libs/three/examples/jsm/","three-mesh-bvh":"./libs/three-mesh-bvh/build/index.module.js"}}\n</script>');
+          fs.writeFileSync(f, h);
+          console.log('www جاهز');
+          FH_EOF
+          cat > scripts/patch_android.mjs <<'FH_EOF'
+          // بعد npx cap add android: يثبّت الوضع الأفقي، ملء الشاشة، إبقاء الشاشة مضاءة، وذاكرة أكبر للتطبيق
+          import fs from 'node:fs'; import path from 'node:path';
+          const man = 'android/app/src/main/AndroidManifest.xml'; let m = fs.readFileSync(man, 'utf8');
+          if (!m.includes('screenOrientation')) m = m.replace('<activity', '<activity android:screenOrientation="sensorLandscape"');
+          if (!m.includes('largeHeap')) m = m.replace('<application', '<application android:largeHeap="true"');
+          fs.writeFileSync(man, m);
+          const dir = 'android/app/src/main/java/com/floorshorror/game'; fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, 'MainActivity.java'), `package com.floorshorror.game;
+
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.WindowManager;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              hide();
+            }
+            @Override public void onWindowFocusChanged(boolean focus) { super.onWindowFocusChanged(focus); if (focus) hide(); }
+            private void hide() {
+              getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+            }
+          }
+          `);
+          console.log('تم تعديل مشروع أندرويد');
+          FH_EOF
+      - run: npm install
+      - run: node scripts/prepare.mjs
+      - run: npx cap add android
+      - run: node scripts/patch_android.mjs
+      - run: npx cap sync android
+      - run: chmod +x android/gradlew && cd android && ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FloorsHorror-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
